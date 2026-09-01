@@ -1,0 +1,243 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.17.0
+  name: queues.pubsubplus.solace.com
+spec:
+  group: pubsubplus.solace.com
+  names:
+    kind: Queue
+    listKind: QueueList
+    plural: queues
+    singular: queue
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.vpn_name
+      name: VPN
+      type: string
+    - jsonPath: .status.queueName
+      name: Queue
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: Ready
+      type: string
+    name: v1beta1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          Queue declaratively manages one queue and its topic subscriptions on a
+          PubSubPlusEventBroker via SEMP.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              QueueSpec defines the desired state of Queue: exactly one queue on the
+              broker per resource. The target broker is never chosen by the Queue author:
+              a QueueSelector in the broker's namespace claims the queue, else the
+              operator default applies.
+            properties:
+              access_type:
+                default: non-exclusive
+                enum:
+                - exclusive
+                - non-exclusive
+                type: string
+              dead_message_queue:
+                default: '#nodmq'
+                type: string
+              egress_enabled:
+                default: true
+                type: boolean
+              ingress_enabled:
+                default: true
+                type: boolean
+              max_bind_count:
+                default: 1000
+                description: MaxBindCount is the maximum number of consumer flows
+                  that can bind.
+                format: int64
+                type: integer
+              max_delivered_unacked_msgs_per_flow:
+                default: 10000
+                description: |-
+                  MaxDeliveredUnackedMsgsPerFlow set to 1 gives strict in-order
+                  redelivery of nacked messages.
+                format: int64
+                maximum: 1000000
+                minimum: 1
+                type: integer
+              max_message_size_megabytes:
+                default: 10
+                format: int64
+                type: integer
+              max_queue_size_megabytes:
+                default: 1000
+                format: int64
+                type: integer
+              max_redelivery_count:
+                default: 0
+                format: int64
+                type: integer
+              max_ttl_seconds:
+                default: 0
+                format: int64
+                type: integer
+              partition_count:
+                default: 0
+                format: int64
+                type: integer
+              partition_rebalance_delay_seconds:
+                default: 5
+                format: int64
+                type: integer
+              partition_rebalance_max_handoff_time_seconds:
+                default: 3
+                format: int64
+                type: integer
+              queue_name:
+                description: |-
+                  QueueName is the name of the queue on the broker. Defaults to
+                  metadata.name; set it when the queue name contains characters not
+                  allowed in Kubernetes object names (e.g. '/' or uppercase).
+                type: string
+              reclaim_policy:
+                default: delete
+                description: 'ReclaimPolicy: delete (default) removes the broker queue
+                  with this resource; retain orphans it instead.'
+                enum:
+                - delete
+                - retain
+                type: string
+              redelivery_delay_enabled:
+                default: false
+                description: RedeliveryDelayEnabled requires local transactions on
+                  the client.
+                type: boolean
+              redelivery_delay_initial_interval_milliseconds:
+                default: 5000
+                format: int64
+                type: integer
+              redelivery_delay_max_interval_milliseconds:
+                default: 5000
+                format: int64
+                type: integer
+              redelivery_delay_multiplier:
+                default: 100
+                format: int64
+                type: integer
+              reject_msg_to_sender_on_discard_behavior:
+                default: never
+                description: |-
+                  RejectMsgToSenderOnDiscardBehavior defaults to never per Solace
+                  recommendation to avoid head-of-line blocking.
+                enum:
+                - always
+                - when-queue-enabled
+                - never
+                type: string
+              subscriptions:
+                description: Subscriptions lists topic subscriptions for the queue.
+                items:
+                  type: string
+                type: array
+              user:
+                description: User is the queue owner; all other clients get no-access
+                  permission.
+                type: string
+              vpn_name:
+                description: VpnName is the Message VPN containing the queue.
+                type: string
+            required:
+            - user
+            - vpn_name
+            type: object
+          status:
+            description: QueueStatus defines the observed state of Queue
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              queueName:
+                description: |-
+                  QueueName is the queue this resource currently manages on the broker;
+                  on a queue_name change the previous queue is deleted (or retained per
+                  reclaim_policy) based on it.
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

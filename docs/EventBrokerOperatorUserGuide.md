@@ -95,6 +95,11 @@ __Contents:__
     - [Update Limitations](#update-limitations)
     - [Deleting a Deployment](#deleting-a-deployment)
     - [Re-Install Broker](#re-install-broker)
+  - [Queue Management](#queue-management)
+    - [Defining a Queue](#defining-a-queue)
+    - [Selecting the broker for a Queue](#selecting-the-broker-for-a-queue)
+    - [Queue deletion when the broker is removed](#queue-deletion-when-the-broker-is-removed)
+    - [Queue Operator settings](#queue-operator-settings)
   - [Operator Deployment Guide](#operator-deployment-guide)
     - [Install Operator](#install-operator)
       - [From Operator Lifecycle Manager](#from-operator-lifecycle-manager)
@@ -1465,6 +1470,85 @@ This initiates the deletion of the event broker deployment.
 As described in the previous section, broker persistent storage is not automatically deleted.
 
 In this case the deployment can be reinstalled and continue from the point before the `delete eventbroker` command was executed by [running `kubectl apply` again](#quick-start), using the same deployment name and parameters as the previous run. This includes explicitly providing the same admin password as before.
+
+##	Queue Management
+
+Besides the broker deployment, the Operator can manage queues and their topic subscriptions declaratively, through two additional custom resources:
+
+* `Queue` - one resource manages exactly one queue plus its topic subscriptions on a broker, configured via SEMP.
+* `QueueSelector` - placed in the broker's namespace, it declares which `Queue` resources that broker serves.
+
+A `Queue` never references a broker itself, so the same queue definition can be applied unchanged to different environments; which broker serves it is decided on the broker side.
+
+### Defining a Queue
+
+```yaml
+apiVersion: pubsubplus.solace.com/v1beta1
+kind: Queue
+metadata:
+  name: my-service-inbox
+spec:
+  vpn_name: my-vpn
+  queue_name: q/my-service/inbox   # optional, defaults to metadata.name
+  user: my-service                 # queue owner; all other clients get no-access
+  subscriptions:
+    - orders/eu/>
+  reclaim_policy: delete           # default; "retain" keeps the broker queue on deletion
+```
+
+All queue attributes are optional except `vpn_name` and `user`; see `kubectl explain queue.spec` for the full list and defaults. A set of operational attributes (for example event thresholds, `respectTtlEnabled`, `redeliveryEnabled`, `permission: no-access`) is applied with fixed values and is not exposed in the spec.
+
+The Operator reconciles the queue as follows:
+
+* The queue is created or updated with the attributes from the spec, and the topic subscriptions on the broker are aligned with `spec.subscriptions` (missing ones are added, others removed).
+* The queue is re-synced periodically (default every minute), so changes made on the broker outside of the `Queue` resource are reverted.
+* Changing `spec.queue_name` moves the resource to the new queue; the previously managed queue is deleted, or kept if `reclaim_policy` is `retain`.
+* Deleting the `Queue` resource deletes the queue from the broker, unless `reclaim_policy` is `retain`.
+
+Progress is reported through the `Ready` status condition and Kubernetes events on the `Queue` resource:
+
+```sh
+kubectl get queues
+kubectl describe queue my-service-inbox
+```
+
+### Selecting the broker for a Queue
+
+The broker serving a `Queue` is resolved in this order:
+
+1. A `QueueSelector` matching the queue's namespace. A `QueueSelector` without `namespaceSelector` matches only its own namespace, for example an environment where the broker and its queues share one namespace. With `namespaceSelector`, it matches all namespaces carrying the given labels:
+   ```yaml
+   apiVersion: pubsubplus.solace.com/v1beta1
+   kind: QueueSelector
+   metadata:
+     name: team-a
+     namespace: messaging    # namespace of the broker
+   spec:
+     eventBrokerRef: my-broker   # optional if the namespace holds a single broker
+     namespaceSelector:
+       matchLabels:
+         solace-queues: team-a
+   ```
+   If several `QueueSelector` resources match a namespace and point to different brokers, the `Queue` is not configured and reports the conflict in its `Ready` condition.
+2. The Operator default broker from the `SOLACE_QUEUE_DEFAULT_BROKER` environment variable (`namespace/name`).
+3. The single `PubSubPlusEventBroker` in the watched namespaces. With more than one broker, a `QueueSelector` or the default broker is required.
+
+The Operator connects to SEMP through the broker service as the `admin` user from the broker's admin credentials secret, using TLS SEMP if TLS is enabled on the broker and plain SEMP otherwise. Queue configuration is replicated between HA nodes by the broker, so one SEMP call per change is sufficient.
+
+### Queue deletion when the broker is removed
+
+The Operator protects `Queue` resources with a finalizer so the broker queue is removed before the resource disappears. If the broker is no longer able to serve the deletion - the `PubSubPlusEventBroker` or its admin credentials secret is gone, the broker is being deleted, or the broker's namespace is terminating - the finalizer is released without contacting the broker. Deleting a namespace that holds both a broker and its queues therefore does not hang on the queues.
+
+### Queue Operator settings
+
+The following environment variables in the Operator [Deployment](#operator) adjust queue management:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `SOLACE_QUEUE_RESYNC_INTERVAL` | `1m` | Go duration between periodic re-syncs of each queue. |
+| `SOLACE_QUEUE_DEFAULT_BROKER` | (none) | `namespace/name` of the broker serving queues not claimed by any `QueueSelector`. |
+
+To find the broker of a `Queue`, the Operator reads `QueueSelector` resources and namespace labels in all watched namespaces. When restricting the Operator RBAC to individual namespaces (see [Operator RBAC](#operator-rbac)), it still requires `get` on the cluster-scoped `namespaces` resource.
 
 ##	Operator Deployment Guide
 

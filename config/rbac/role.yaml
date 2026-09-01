@@ -64,6 +64,7 @@ rules:
   - pubsubplus.solace.com
   resources:
   - pubsubpluseventbrokers
+  - queues
   verbs:
   - create
   - delete
@@ -76,16 +77,26 @@ rules:
   - pubsubplus.solace.com
   resources:
   - pubsubpluseventbrokers/finalizers
+  - queues/finalizers
   verbs:
   - update
 - apiGroups:
   - pubsubplus.solace.com
   resources:
   - pubsubpluseventbrokers/status
+  - queues/status
   verbs:
   - get
   - patch
   - update
+- apiGroups:
+  - pubsubplus.solace.com
+  resources:
+  - queueselectors
+  verbs:
+  - get
+  - list
+  - watch
 - apiGroups:
   - rbac.authorization.k8s.io
   resources:

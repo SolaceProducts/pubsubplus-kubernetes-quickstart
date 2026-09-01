@@ -23,6 +23,7 @@ import (
 	ctrlruntime_cache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"strings"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -32,6 +33,7 @@ import (
 	"k8s.io/client-go/rest"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -122,6 +124,16 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "PubSubPlusEventBroker")
 		os.Exit(1)
 	}
+	if err = (&controllers.QueueReconciler{
+		Client:         mgr.GetClient(),
+		Scheme:         mgr.GetScheme(),
+		Recorder:       mgr.GetEventRecorderFor("Queue"),
+		Broker:         getDefaultQueueBroker(),
+		ResyncInterval: getQueueResyncInterval(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "Queue")
+		os.Exit(1)
+	}
 	//+kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
@@ -138,6 +150,36 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+// getDefaultQueueBroker parses SOLACE_QUEUE_DEFAULT_BROKER (namespace/name)
+// into the broker serving Queues that no QueueSelector claims.
+func getDefaultQueueBroker() types.NamespacedName {
+	value, found := os.LookupEnv("SOLACE_QUEUE_DEFAULT_BROKER")
+	if !found || value == "" {
+		return types.NamespacedName{}
+	}
+	parts := strings.SplitN(value, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		setupLog.Info("Ignoring malformed SOLACE_QUEUE_DEFAULT_BROKER, expected namespace/name", "value", value)
+		return types.NamespacedName{}
+	}
+	return types.NamespacedName{Namespace: parts[0], Name: parts[1]}
+}
+
+// getQueueResyncInterval parses SOLACE_QUEUE_RESYNC_INTERVAL (Go duration,
+// e.g. "5m") into the Queue drift-detection period; zero = controller default.
+func getQueueResyncInterval() time.Duration {
+	value, found := os.LookupEnv("SOLACE_QUEUE_RESYNC_INTERVAL")
+	if !found || value == "" {
+		return 0
+	}
+	interval, err := time.ParseDuration(value)
+	if err != nil || interval <= 0 {
+		setupLog.Info("Ignoring malformed SOLACE_QUEUE_RESYNC_INTERVAL", "value", value)
+		return 0
+	}
+	return interval
 }
 
 // getWatchNamespace returns the Namespace the operator should be watching for changes
