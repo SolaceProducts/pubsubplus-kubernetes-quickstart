@@ -25,7 +25,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func testTlsSecret(name, namespace, resourceVersion string, data map[string][]byte) *corev1.Secret {
@@ -206,7 +208,7 @@ func TestNeedsTlsAnnotationMigration(t *testing.T) {
 	}
 }
 
-func TestMigrateLegacyTlsAnnotations(t *testing.T) {
+func TestMigrateLegacyAnnotations(t *testing.T) {
 	const (
 		legacyRV    = "1000"
 		contentHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -251,8 +253,8 @@ func TestMigrateLegacyTlsAnnotations(t *testing.T) {
 		}
 		ctx := context.Background()
 
-		if err := r.migrateLegacyTlsAnnotations(ctx, broker, []*appsv1.StatefulSet{sts}, contentHash, legacyRV); err != nil {
-			t.Fatalf("migrateLegacyTlsAnnotations returned error: %v", err)
+		if err := r.migrateLegacyAnnotations(ctx, broker, []*appsv1.StatefulSet{sts}, contentHash, legacyRV, "spec1", "spec1"); err != nil {
+			t.Fatalf("migrateLegacyAnnotations returned error: %v", err)
 		}
 
 		gotSts := &appsv1.StatefulSet{}
@@ -283,8 +285,8 @@ func TestMigrateLegacyTlsAnnotations(t *testing.T) {
 		}
 		ctx := context.Background()
 
-		if err := r.migrateLegacyTlsAnnotations(ctx, broker, []*appsv1.StatefulSet{sts}, contentHash, "1005"); err != nil {
-			t.Fatalf("migrateLegacyTlsAnnotations returned error: %v", err)
+		if err := r.migrateLegacyAnnotations(ctx, broker, []*appsv1.StatefulSet{sts}, contentHash, "1005", "spec1", "spec1"); err != nil {
+			t.Fatalf("migrateLegacyAnnotations returned error: %v", err)
 		}
 
 		gotPod := &corev1.Pod{}
@@ -296,14 +298,68 @@ func TestMigrateLegacyTlsAnnotations(t *testing.T) {
 		}
 	})
 
+	t.Run("restamps legacy spec annotation in place without recreating pods", func(t *testing.T) {
+		sts := makeSts(contentHash)
+		sts.Spec.Template.ObjectMeta.Annotations[brokerSpecSignatureAnnotationName] = "legacy-spec"
+		pod := makePod("broker-pod-p-0", legacyRV)
+		pod.ObjectMeta.Annotations[brokerSpecSignatureAnnotationName] = "legacy-spec"
+		other := makePod("broker-pod-b-0", contentHash)
+		other.ObjectMeta.Annotations[brokerSpecSignatureAnnotationName] = "older-spec"
+		updates := 0
+		r := &PubSubPlusEventBrokerReconciler{
+			Client: fake.NewClientBuilder().WithObjects(sts, pod, other).WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					updates++
+					return c.Update(ctx, obj, opts...)
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					t.Errorf("migration must not delete %s", obj.GetName())
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).Build(),
+		}
+		ctx := context.Background()
+
+		if err := r.migrateLegacyAnnotations(ctx, broker, []*appsv1.StatefulSet{sts}, contentHash, legacyRV, "new-spec", "legacy-spec"); err != nil {
+			t.Fatalf("migrateLegacyAnnotations returned error: %v", err)
+		}
+		if updates != 2 {
+			t.Errorf("updates = %d, want one per migrated object (sts + pod)", updates)
+		}
+		gotSts := &appsv1.StatefulSet{}
+		if err := r.Get(ctx, types.NamespacedName{Name: sts.Name, Namespace: sts.Namespace}, gotSts); err != nil {
+			t.Fatal(err)
+		}
+		if got := gotSts.Spec.Template.ObjectMeta.Annotations[brokerSpecSignatureAnnotationName]; got != "new-spec" {
+			t.Errorf("sts spec annotation = %q, want new-spec", got)
+		}
+		gotPod := &corev1.Pod{}
+		if err := r.Get(ctx, types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}, gotPod); err != nil {
+			t.Fatal(err)
+		}
+		if got := gotPod.ObjectMeta.Annotations[brokerSpecSignatureAnnotationName]; got != "new-spec" {
+			t.Errorf("pod spec annotation = %q, want new-spec", got)
+		}
+		if got := gotPod.ObjectMeta.Annotations[tlsSecretSignatureAnnotationName]; got != contentHash {
+			t.Errorf("pod TLS annotation = %q, want content hash in the same update", got)
+		}
+		gotOther := &corev1.Pod{}
+		if err := r.Get(ctx, types.NamespacedName{Name: other.Name, Namespace: other.Namespace}, gotOther); err != nil {
+			t.Fatal(err)
+		}
+		if got := gotOther.ObjectMeta.Annotations[brokerSpecSignatureAnnotationName]; got != "older-spec" {
+			t.Errorf("pod with a really outdated spec annotation was modified to %q", got)
+		}
+	})
+
 	t.Run("no-op when content hash is empty", func(t *testing.T) {
 		sts := makeSts(legacyRV)
 		pod := makePod("broker-pod-p-0", legacyRV)
 		r := &PubSubPlusEventBrokerReconciler{
 			Client: fake.NewClientBuilder().WithObjects(sts, pod).Build(),
 		}
-		if err := r.migrateLegacyTlsAnnotations(context.Background(), broker, []*appsv1.StatefulSet{sts}, "", legacyRV); err != nil {
-			t.Fatalf("migrateLegacyTlsAnnotations returned error: %v", err)
+		if err := r.migrateLegacyAnnotations(context.Background(), broker, []*appsv1.StatefulSet{sts}, "", legacyRV, "spec1", ""); err != nil {
+			t.Fatalf("migrateLegacyAnnotations returned error: %v", err)
 		}
 		if sts.Spec.Template.ObjectMeta.Annotations[tlsSecretSignatureAnnotationName] != legacyRV {
 			t.Error("sts annotation modified despite empty content hash")
@@ -339,7 +395,7 @@ func TestBrokerPodOutdated(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := brokerPodOutdated(tt.pod, tt.expectedBrokerHash, tt.expectedTlsSecretHash, tt.legacyResourceVersion); got != tt.want {
+			if got := brokerPodOutdated(tt.pod, brokerSignatures{SpecHash: tt.expectedBrokerHash, TlsSecretHash: tt.expectedTlsSecretHash, TlsSecretResourceVersion: tt.legacyResourceVersion}); got != tt.want {
 				t.Errorf("brokerPodOutdated() = %v, want %v", got, tt.want)
 			}
 		})
@@ -378,9 +434,118 @@ func TestBrokerStsOutdated(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := brokerStsOutdated(tt.sts, tt.expectedBrokerHash, tt.expectedTlsSecretHash, tt.legacyResourceVersion); got != tt.want {
+			if got := brokerStsOutdated(tt.sts, brokerSignatures{SpecHash: tt.expectedBrokerHash, TlsSecretHash: tt.expectedTlsSecretHash, TlsSecretResourceVersion: tt.legacyResourceVersion}); got != tt.want {
 				t.Errorf("brokerStsOutdated() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestBrokerOutdatedAcceptsLegacySpecHash(t *testing.T) {
+	annotations := func(specHash string) map[string]string {
+		return map[string]string{brokerSpecSignatureAnnotationName: specHash, tlsSecretSignatureAnnotationName: "hash-abc"}
+	}
+	expected := brokerSignatures{SpecHash: "new", LegacySpecHash: "legacy", TlsSecretHash: "hash-abc", TlsSecretResourceVersion: "1000"}
+	tests := []struct {
+		name     string
+		recorded string
+		tls      string
+		want     string
+	}{
+		{"current hash", "new", "hash-abc", ""},
+		{"legacy hash", "legacy", "hash-abc", ""},
+		{"other hash", "other", "hash-abc", outdatedReasonBrokerSpecChanged},
+		{"tls changed", "legacy", "hash-old", outdatedReasonTlsSecretChanged},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := annotations(tt.recorded)
+			a[tlsSecretSignatureAnnotationName] = tt.tls
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: a}}
+			sts := &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Annotations: a}}}}
+			if got := brokerPodOutdatedReason(pod, expected); got != tt.want {
+				t.Errorf("brokerPodOutdatedReason() = %q, want %q", got, tt.want)
+			}
+			if got := brokerStsOutdatedReason(sts, expected); got != tt.want {
+				t.Errorf("brokerStsOutdatedReason() = %q, want %q", got, tt.want)
+			}
+			if got := brokerPodOutdated(pod, expected); got != (tt.want != "") {
+				t.Errorf("brokerPodOutdated() = %v", got)
+			}
+			if got := brokerStsOutdated(sts, expected); got != (tt.want != "") {
+				t.Errorf("brokerStsOutdated() = %v", got)
+			}
+		})
+	}
+	t.Run("legacy hash of the real spec", func(t *testing.T) {
+		spec := eventbrokerv1beta1.EventBrokerSpec{Storage: eventbrokerv1beta1.Storage{MessagingNodeStorageSize: "30Gi"}}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{brokerSpecSignatureAnnotationName: legacyBrokerSpecHash(spec)}}}
+		sigs := brokerSignatures{SpecHash: brokerSpecHash(spec), LegacySpecHash: legacyBrokerSpecHash(spec)}
+		if brokerPodOutdated(pod, sigs) {
+			t.Error("pod stamped by the previous operator version must not be restarted")
+		}
+	})
+}
+
+func hashTestSpec(messagingSize string) eventbrokerv1beta1.EventBrokerSpec {
+	return eventbrokerv1beta1.EventBrokerSpec{
+		Redundancy: true,
+		Storage: eventbrokerv1beta1.Storage{
+			MessagingNodeStorageSize: messagingSize,
+			MonitorNodeStorageSize:   "3Gi",
+			UseStorageClass:          "standard",
+		},
+		Timezone: "Europe/Berlin",
+	}
+}
+
+func TestLegacyBrokerSpecHashGoldenValues(t *testing.T) {
+	// Values produced by brokerSpecHash before storage sizes were normalized; pods annotated
+	// by earlier operator versions carry them.
+	tests := []struct {
+		name string
+		spec eventbrokerv1beta1.EventBrokerSpec
+		want string
+	}{
+		{"empty spec", eventbrokerv1beta1.EventBrokerSpec{}, "83d1d8f45e34189f"},
+		{"30Gi", hashTestSpec("30Gi"), "b8e6cfd6e3c74495"},
+		{"50Gi", hashTestSpec("50Gi"), "2b783fcdf75b3f7c"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := legacyBrokerSpecHash(tt.spec); got != tt.want {
+				t.Errorf("legacyBrokerSpecHash() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBrokerSpecHashIgnoresStorageSize(t *testing.T) {
+	base := brokerSpecHash(hashTestSpec("30Gi"))
+	if got := brokerSpecHash(hashTestSpec("50Gi")); got != base {
+		t.Errorf("messaging storage size change altered the hash: %q vs %q", got, base)
+	}
+	if got := brokerSpecHash(hashTestSpec("")); got != base {
+		t.Errorf("default (empty) storage size must hash like an explicit persistent size: %q vs %q", got, base)
+	}
+	monitor := hashTestSpec("30Gi")
+	monitor.Storage.MonitorNodeStorageSize = "5Gi"
+	if got := brokerSpecHash(monitor); got != base {
+		t.Errorf("monitor storage size change altered the hash: %q vs %q", got, base)
+	}
+	if got := brokerSpecHash(hashTestSpec("0")); got == base {
+		t.Error("switching messaging nodes to ephemeral storage must change the hash")
+	}
+	monitor.Storage.MonitorNodeStorageSize = "0"
+	if got := brokerSpecHash(monitor); got == base {
+		t.Error("switching the monitor node to ephemeral storage must change the hash")
+	}
+	other := hashTestSpec("30Gi")
+	other.Timezone = "UTC"
+	if got := brokerSpecHash(other); got == base {
+		t.Error("non-storage spec change must still change the hash")
+	}
+	if base == legacyBrokerSpecHash(hashTestSpec("30Gi")) {
+		t.Error("normalized hash should differ from the legacy hash, otherwise the migration is untestable")
 	}
 }

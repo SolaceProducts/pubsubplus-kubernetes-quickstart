@@ -1534,13 +1534,15 @@ spec:
                     type: array
                   messagingNodeStorageSize:
                     default: 30Gi
-                    description: MessagingNodeStorageSize if provided will assign
-                      the minimum persistent storage to be used by the message nodes.
+                    description: |-
+                      MessagingNodeStorageSize if provided will assign the minimum persistent storage to be used by the message nodes.
+                      Increasing the size expands the existing PersistentVolumeClaims in place if the StorageClass allows volume expansion; shrinking is not supported.
                     type: string
                   monitorNodeStorageSize:
                     default: 3Gi
-                    description: MonitorNodeStorageSize if provided this will create
-                      and assign the minimum recommended storage to Monitor pods.
+                    description: |-
+                      MonitorNodeStorageSize if provided this will create and assign the minimum recommended storage to Monitor pods.
+                      Increasing the size expands the existing PersistentVolumeClaims in place if the StorageClass allows volume expansion; shrinking is not supported.
                     type: string
                   slow:
                     default: false
@@ -1605,6 +1607,33 @@ spec:
                     type: string
                   brokerImage:
                     type: string
+                  dataVolumes:
+                    description: DataVolumes reports the operator-managed data volumes
+                      of the broker nodes
+                    items:
+                      description: DataVolumeStatus reports the size of the data PersistentVolumeClaim
+                        of one broker node
+                      properties:
+                        capacity:
+                          description: Capacity is the actual storage capacity reported
+                            in the PersistentVolumeClaim status
+                          type: string
+                        claimName:
+                          description: ClaimName is the name of the PersistentVolumeClaim
+                          type: string
+                        node:
+                          description: Node is the broker node type the volume belongs
+                            to
+                          type: string
+                        requested:
+                          description: Requested is the storage size requested in
+                            the PersistentVolumeClaim spec
+                          type: string
+                      required:
+                      - claimName
+                      - node
+                      type: object
+                    type: array
                   haDeployment:
                     type: string
                   serviceName:
