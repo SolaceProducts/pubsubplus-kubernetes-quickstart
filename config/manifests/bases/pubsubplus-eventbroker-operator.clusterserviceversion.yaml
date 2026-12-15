@@ -58,6 +58,16 @@ spec:
         displayName: System Scaling
         path: systemScaling
       version: v1beta1
+    - description: Queue and its topic subscriptions on a PubSub+ Event Broker
+      displayName: Queue
+      kind: Queue
+      name: queues.pubsubplus.solace.com
+      version: v1beta1
+    - description: Assigns Queue resources to the PubSub+ Event Broker in its namespace
+      displayName: Queue Selector
+      kind: QueueSelector
+      name: queueselectors.pubsubplus.solace.com
+      version: v1beta1
   description: |
     ## Solace PubSub+ Platform
     Solace [PubSub+ Platform](https://solace.com/products/platform/) is a complete event streaming and management platform

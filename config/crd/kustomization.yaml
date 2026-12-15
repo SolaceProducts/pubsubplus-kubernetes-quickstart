@@ -3,6 +3,8 @@
 # It should be run by config/default
 resources:
 - bases/pubsubplus.solace.com_pubsubpluseventbrokers.yaml
+- bases/pubsubplus.solace.com_queues.yaml
+- bases/pubsubplus.solace.com_queueselectors.yaml
 #+kubebuilder:scaffold:crdkustomizeresource
 
 patchesStrategicMerge:

@@ -1,0 +1,10 @@
+apiVersion: pubsubplus.solace.com/v1beta1
+kind: Queue
+metadata:
+  name: my-service-inbox
+spec:
+  vpn_name: my-vpn
+  queue_name: q/my-service/inbox
+  user: my-service
+  subscriptions:
+    - t/example/events/>

@@ -1,0 +1,9 @@
+apiVersion: pubsubplus.solace.com/v1beta1
+kind: QueueSelector
+metadata:
+  name: team-a
+spec:
+  eventBrokerRef: my-broker
+  namespaceSelector:
+    matchLabels:
+      solace-queues: team-a
