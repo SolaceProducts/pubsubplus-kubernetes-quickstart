@@ -36,20 +36,12 @@ import (
 )
 
 // statefulsetForEventBroker returns a new pubsubpluseventbroker StatefulSet object
-func (r *PubSubPlusEventBrokerReconciler) createStatefulsetForEventBroker(stsName string, ctx context.Context, m *eventbrokerv1beta1.PubSubPlusEventBroker, sa *corev1.ServiceAccount, adminSecret *corev1.Secret, preSharedAuthKeySecret *corev1.Secret, monitoringSecret *corev1.Secret) *appsv1.StatefulSet {
+func (r *PubSubPlusEventBrokerReconciler) createStatefulsetForEventBroker(stsName string, ctx context.Context, m *eventbrokerv1beta1.PubSubPlusEventBroker, sa *corev1.ServiceAccount, adminSecret *corev1.Secret, preSharedAuthKeySecret *corev1.Secret, monitoringSecret *corev1.Secret) (*appsv1.StatefulSet, error) {
 	nodeType := getBrokerNodeType(stsName)
 
-	// Determine broker sizing
-	var storageSize string
-	if nodeType == "monitor" {
-		monitorNodeSize := strings.TrimSpace(m.Spec.Storage.MonitorNodeStorageSize)
-		if len(strings.TrimSpace(monitorNodeSize)) == 0 || monitorNodeSize == "0" {
-			storageSize = "3Gi"
-		} else {
-			storageSize = m.Spec.Storage.MonitorNodeStorageSize
-		}
-	} else {
-		storageSize = (map[bool]string{true: "7Gi", false: getBrokerMessageNodeStorageSize(&m.Spec.Storage)})[m.Spec.Developer]
+	storageSize, managedDataVolume, err := desiredDataVolumeSize(m, nodeType)
+	if err != nil {
+		return nil, err
 	}
 	dep := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -72,20 +64,17 @@ func (r *PubSubPlusEventBrokerReconciler) createStatefulsetForEventBroker(stsNam
 		},
 	}
 
-	if len(m.Spec.Storage.CustomVolumeMount) == 0 && !usesEphemeralStorageForMonitoringNode(&m.Spec.Storage, nodeType) && !usesEphemeralStorageForMessageNode(&m.Spec.Storage, nodeType) {
-		if strings.Contains(storageSize, "B") {
-			storageSize = strings.Replace(storageSize, "B", "", -1)
-		}
+	if managedDataVolume {
 		dep.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{
 			{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: "data",
+					Name: dataVolumeName,
 				},
 				Spec: corev1.PersistentVolumeClaimSpec{
 					AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
 					Resources: corev1.VolumeResourceRequirements{
 						Requests: map[corev1.ResourceName]resource.Quantity{
-							corev1.ResourceStorage: resource.MustParse(storageSize),
+							corev1.ResourceStorage: storageSize,
 						},
 					},
 				},
@@ -101,7 +90,62 @@ func (r *PubSubPlusEventBrokerReconciler) createStatefulsetForEventBroker(stsNam
 	r.updateStatefulsetForEventBroker(dep, ctx, m, sa, adminSecret, preSharedAuthKeySecret, monitoringSecret)
 	// Set PubSubPlusEventBroker instance as the owner and controller
 	ctrl.SetControllerReference(m, dep, r.Scheme)
-	return dep
+	return dep, nil
+}
+
+// desiredDataVolumeSize returns the size of the operator-managed data volume of a broker node.
+// managed is false if the node uses ephemeral storage or a custom volume mount.
+func desiredDataVolumeSize(m *eventbrokerv1beta1.PubSubPlusEventBroker, nodeType string) (qty resource.Quantity, managed bool, err error) {
+	if len(m.Spec.Storage.CustomVolumeMount) > 0 ||
+		usesEphemeralStorageForMonitoringNode(&m.Spec.Storage, nodeType) ||
+		usesEphemeralStorageForMessageNode(&m.Spec.Storage, nodeType) {
+		return resource.Quantity{}, false, nil
+	}
+	var storageSize string
+	if nodeType == "monitor" {
+		monitorNodeSize := strings.TrimSpace(m.Spec.Storage.MonitorNodeStorageSize)
+		if len(monitorNodeSize) == 0 || monitorNodeSize == "0" {
+			storageSize = "3Gi"
+		} else {
+			storageSize = m.Spec.Storage.MonitorNodeStorageSize
+		}
+	} else {
+		storageSize = (map[bool]string{true: "7Gi", false: getBrokerMessageNodeStorageSize(&m.Spec.Storage)})[m.Spec.Developer]
+	}
+	storageSize = strings.Replace(storageSize, "B", "", -1)
+	qty, err = resource.ParseQuantity(storageSize)
+	if err != nil {
+		return resource.Quantity{}, true, fmt.Errorf("invalid storage size %q for %s node: %w", storageSize, nodeType, err)
+	}
+	return qty, true, nil
+}
+
+// effectiveMaxSpoolUsageMB returns the max spool usage in MB configured on the messaging nodes,
+// including spec.systemScaling overrides. Misconfigured values fall back to the default like
+// updateStatefulsetForEventBroker does, without recording the error.
+func effectiveMaxSpoolUsageMB(m *eventbrokerv1beta1.PubSubPlusEventBroker) int {
+	maxSpoolUsage := (map[bool]int{true: DefaultDeveloperModeMaxSpoolUsage, false: DefaultMessagingNodeMaxSpoolUsage})[m.Spec.Developer]
+	if m.Spec.SystemScaling == nil {
+		return maxSpoolUsage
+	}
+	scalingParamMap := parseScalingParameterWithUnKnownFieldsToMap(m.Spec.SystemScaling)
+	if !m.Spec.Developer {
+		if maxSpoolUsageValue, ok := scalingParamMap["maxSpoolUsage"]; ok && maxSpoolUsageValue != "" {
+			if maxSpoolUsageValueFloat, ok := maxSpoolUsageValue.(float64); ok {
+				maxSpoolUsage = int(maxSpoolUsageValueFloat)
+			}
+		}
+	}
+	for key, val := range scalingParamMap {
+		if strings.ToLower(scalingParameterMaxSpoolUsage) == strings.ToLower(key) {
+			value, err := strconv.Atoi(fmt.Sprint(val))
+			if value == 0 || err != nil {
+				value = DefaultMessagingNodeMaxSpoolUsage
+			}
+			maxSpoolUsage = value
+		}
+	}
+	return maxSpoolUsage
 }
 
 // statefulsetForEventBroker returns an updated pubsubpluseventbroker StatefulSet object
@@ -136,7 +180,7 @@ func (r *PubSubPlusEventBrokerReconciler) updateStatefulsetForEventBroker(sts *a
 		memLimits = (map[bool]string{true: DefaultDeveloperModeMemoryLimits, false: DefaultMessagingNodeMemoryLimits})[m.Spec.Developer]
 		maxConnections = (map[bool]int{true: DefaultDeveloperModeMaxConnections, false: DefaultMessagingNodeMaxConnections})[m.Spec.Developer]
 		maxQueueMessages = (map[bool]int{true: DefaultDeveloperModeMaxQueueMessages, false: DefaultMessagingNodeMaxQueueMessages})[m.Spec.Developer]
-		maxSpoolUsage = (map[bool]int{true: DefaultDeveloperModeMaxSpoolUsage, false: DefaultMessagingNodeMaxSpoolUsage})[m.Spec.Developer]
+		maxSpoolUsage = effectiveMaxSpoolUsageMB(m)
 
 		scalingParamMap := parseScalingParameterWithUnKnownFieldsToMap(m.Spec.SystemScaling)
 		// Overwrite for any values defined in spec.systemScaling
@@ -156,10 +200,6 @@ func (r *PubSubPlusEventBrokerReconciler) updateStatefulsetForEventBroker(sts *a
 			if maxQueueMessagesValue, ok := scalingParamMap["maxQueueMessages"]; ok && maxQueueMessagesValue != "" {
 				maxQueueMessagesValueFloat := maxQueueMessagesValue.(float64)
 				maxQueueMessages = int(maxQueueMessagesValueFloat)
-			}
-			if maxSpoolUsageValue, ok := scalingParamMap["maxSpoolUsage"]; ok && maxSpoolUsageValue != "" {
-				maxSpoolUsageValueFloat := maxSpoolUsageValue.(float64)
-				maxSpoolUsage = int(maxSpoolUsageValueFloat)
 			}
 		}
 	}

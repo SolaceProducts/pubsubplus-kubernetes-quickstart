@@ -198,11 +198,13 @@ type Storage struct {
 	//+kubebuilder:validation:Type:=string
 	//+kubebuilder:default:="30Gi"
 	// MessagingNodeStorageSize if provided will assign the minimum persistent storage to be used by the message nodes.
+	// Increasing the size expands the existing PersistentVolumeClaims in place if the StorageClass allows volume expansion; shrinking is not supported.
 	MessagingNodeStorageSize string `json:"messagingNodeStorageSize,omitempty"`
 	//+optional
 	//+kubebuilder:validation:Type:=string
 	//+kubebuilder:default:="3Gi"
 	// MonitorNodeStorageSize if provided this will create and assign the minimum recommended storage to Monitor pods.
+	// Increasing the size expands the existing PersistentVolumeClaims in place if the StorageClass allows volume expansion; shrinking is not supported.
 	MonitorNodeStorageSize string `json:"monitorNodeStorageSize,omitempty"`
 	//+optional
 	//+kubebuilder:validation:Type:=array
@@ -469,6 +471,20 @@ type BrokerSubStatus struct {
 	ServiceType            string   `json:"serviceType,omitempty"`
 	StatefulSets           []string `json:"statefulSets,omitempty"`
 	BrokerImage            string   `json:"brokerImage,omitempty"`
+	// DataVolumes reports the operator-managed data volumes of the broker nodes
+	DataVolumes []DataVolumeStatus `json:"dataVolumes,omitempty"`
+}
+
+// DataVolumeStatus reports the size of the data PersistentVolumeClaim of one broker node
+type DataVolumeStatus struct {
+	// Node is the broker node type the volume belongs to
+	Node string `json:"node"`
+	// ClaimName is the name of the PersistentVolumeClaim
+	ClaimName string `json:"claimName"`
+	// Requested is the storage size requested in the PersistentVolumeClaim spec
+	Requested string `json:"requested,omitempty"`
+	// Capacity is the actual storage capacity reported in the PersistentVolumeClaim status
+	Capacity string `json:"capacity,omitempty"`
 }
 
 type MonitoringSubStatus struct {

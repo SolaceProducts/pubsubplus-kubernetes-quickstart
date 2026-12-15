@@ -32,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 var (
@@ -90,16 +91,44 @@ func needsTlsAnnotationMigration(recorded string, contentHash string, currentRes
 	return contentHash != "" && recorded != "" && recorded != contentHash && recorded == currentResourceVersion
 }
 
-func (r *PubSubPlusEventBrokerReconciler) migrateLegacyTlsAnnotations(ctx context.Context, m *eventbrokerv1beta1.PubSubPlusEventBroker, stss []*appsv1.StatefulSet, contentHash string, currentResourceVersion string) error {
-	if contentHash == "" {
+func needsSpecAnnotationMigration(recorded string, specHash string, legacySpecHash string) bool {
+	return legacySpecHash != "" && legacySpecHash != specHash && recorded == legacySpecHash
+}
+
+// migrateAnnotations rewrites legacy-format signature annotations to their current format and
+// reports which ones were changed.
+func migrateAnnotations(annotations map[string]string, contentHash string, tlsResourceVersion string, specHash string, legacySpecHash string) []string {
+	var migrated []string
+	if annotations == nil {
+		return nil
+	}
+	if needsTlsAnnotationMigration(annotations[tlsSecretSignatureAnnotationName], contentHash, tlsResourceVersion) {
+		annotations[tlsSecretSignatureAnnotationName] = contentHash
+		migrated = append(migrated, tlsSecretSignatureAnnotationName)
+	}
+	if needsSpecAnnotationMigration(annotations[brokerSpecSignatureAnnotationName], specHash, legacySpecHash) {
+		annotations[brokerSpecSignatureAnnotationName] = specHash
+		migrated = append(migrated, brokerSpecSignatureAnnotationName)
+	}
+	return migrated
+}
+
+// migrateLegacyAnnotations rewrites signature annotations recorded by older operator versions on
+// the StatefulSet pod templates and broker pods in place, while they provably reflect the current
+// state, so that the format change alone does not restart the brokers:
+// a TLS annotation holding the current secret resourceVersion becomes the content hash, and a
+// spec annotation holding legacyBrokerSpecHash of the current spec becomes brokerSpecHash.
+func (r *PubSubPlusEventBrokerReconciler) migrateLegacyAnnotations(ctx context.Context, m *eventbrokerv1beta1.PubSubPlusEventBroker, stss []*appsv1.StatefulSet, contentHash string, tlsResourceVersion string, specHash string, legacySpecHash string) error {
+	log := ctrllog.FromContext(ctx)
+	if contentHash == "" && (legacySpecHash == "" || legacySpecHash == specHash) {
 		return nil
 	}
 	for _, sts := range stss {
 		if sts == nil {
 			continue
 		}
-		if needsTlsAnnotationMigration(sts.Spec.Template.ObjectMeta.Annotations[tlsSecretSignatureAnnotationName], contentHash, currentResourceVersion) {
-			sts.Spec.Template.ObjectMeta.Annotations[tlsSecretSignatureAnnotationName] = contentHash
+		if migrated := migrateAnnotations(sts.Spec.Template.ObjectMeta.Annotations, contentHash, tlsResourceVersion, specHash, legacySpecHash); len(migrated) > 0 {
+			log.Info("Migrating legacy signature annotations on StatefulSet pod template", "StatefulSet.Name", sts.Name, "annotations", migrated)
 			if err := r.Update(ctx, sts); err != nil {
 				return err
 			}
@@ -115,8 +144,8 @@ func (r *PubSubPlusEventBrokerReconciler) migrateLegacyTlsAnnotations(ctx contex
 	}
 	for i := range podList.Items {
 		pod := &podList.Items[i]
-		if needsTlsAnnotationMigration(pod.ObjectMeta.Annotations[tlsSecretSignatureAnnotationName], contentHash, currentResourceVersion) {
-			pod.ObjectMeta.Annotations[tlsSecretSignatureAnnotationName] = contentHash
+		if migrated := migrateAnnotations(pod.ObjectMeta.Annotations, contentHash, tlsResourceVersion, specHash, legacySpecHash); len(migrated) > 0 {
+			log.Info("Migrating legacy signature annotations on broker pod", "Pod.Name", pod.Name, "annotations", migrated)
 			if err := r.Update(ctx, pod); err != nil {
 				return err
 			}
@@ -125,7 +154,26 @@ func (r *PubSubPlusEventBrokerReconciler) migrateLegacyTlsAnnotations(ctx contex
 	return nil
 }
 
+// brokerSpecHash is the signature of the spec parts that affect the StatefulSet / broker Pods.
+// Storage sizes only contribute whether the node uses ephemeral or persistent storage: size
+// changes are applied by expanding the data volumes, not by restarting the pods.
 func brokerSpecHash(s eventbrokerv1beta1.EventBrokerSpec) string {
+	normalized := s.DeepCopy()
+	normalized.Storage.MessagingNodeStorageSize = normalizeStorageSizeForHash(normalized.Storage.MessagingNodeStorageSize)
+	normalized.Storage.MonitorNodeStorageSize = normalizeStorageSizeForHash(normalized.Storage.MonitorNodeStorageSize)
+	return legacyBrokerSpecHash(*normalized)
+}
+
+func normalizeStorageSizeForHash(size string) string {
+	if size == "0" {
+		return "0"
+	}
+	return "persistent"
+}
+
+// legacyBrokerSpecHash is the spec signature recorded by operator versions that restarted the
+// pods on storage size changes; its output must not change.
+func legacyBrokerSpecHash(s eventbrokerv1beta1.EventBrokerSpec) string {
 	brokerSpecSubset := s.DeepCopy()
 	// Mask anything that is not relevant to the StatefulSet / broker Pods
 	brokerSpecSubset.Monitoring = eventbrokerv1beta1.Monitoring{}
@@ -154,18 +202,59 @@ func brokerServiceOutdated(service *corev1.Service, expectedBrokerServiceHash st
 	return result
 }
 
-func brokerStsOutdated(sts *appsv1.StatefulSet, expectedBrokerSpecHash string, expectedTlsSecretHash string, legacyTlsSecretResourceVersion string) bool {
-	if sts.Spec.Template.ObjectMeta.Annotations[brokerSpecSignatureAnnotationName] != expectedBrokerSpecHash {
-		return true
-	}
-	return !tlsSecretUpToDate(sts.Spec.Template.ObjectMeta.Annotations[tlsSecretSignatureAnnotationName], expectedTlsSecretHash, legacyTlsSecretResourceVersion)
+// brokerSignatures holds the expected signature annotation values of the broker pods.
+type brokerSignatures struct {
+	// SpecHash is brokerSpecHash of the current spec
+	SpecHash string
+	// LegacySpecHash is legacyBrokerSpecHash of the current spec, also accepted as up to date
+	LegacySpecHash string
+	// TlsSecretHash is the TLS secret content hash, empty if TLS is not checked
+	TlsSecretHash string
+	// TlsSecretResourceVersion is the TLS secret resourceVersion, also accepted as up to date
+	TlsSecretResourceVersion string
 }
 
-func brokerPodOutdated(pod *corev1.Pod, expectedBrokerSpecHash string, expectedTlsSecretHash string, legacyTlsSecretResourceVersion string) bool {
-	if pod.ObjectMeta.Annotations[brokerSpecSignatureAnnotationName] != expectedBrokerSpecHash {
-		return true
+func (r *PubSubPlusEventBrokerReconciler) currentBrokerSignatures(ctx context.Context, m *eventbrokerv1beta1.PubSubPlusEventBroker) brokerSignatures {
+	tlsHash, tlsResourceVersion := r.tlsSecretHash(ctx, m)
+	return brokerSignatures{
+		SpecHash:                 brokerSpecHash(m.Spec),
+		LegacySpecHash:           legacyBrokerSpecHash(m.Spec),
+		TlsSecretHash:            tlsHash,
+		TlsSecretResourceVersion: tlsResourceVersion,
 	}
-	return !tlsSecretUpToDate(pod.ObjectMeta.Annotations[tlsSecretSignatureAnnotationName], expectedTlsSecretHash, legacyTlsSecretResourceVersion)
+}
+
+const (
+	outdatedReasonBrokerSpecChanged = "brokerSpecChanged"
+	outdatedReasonTlsSecretChanged  = "tlsSecretChanged"
+)
+
+// outdatedReason returns "" if the annotations match the expected signatures, otherwise why not.
+func outdatedReason(annotations map[string]string, expected brokerSignatures) string {
+	recordedSpec := annotations[brokerSpecSignatureAnnotationName]
+	if recordedSpec != expected.SpecHash && (expected.LegacySpecHash == "" || recordedSpec != expected.LegacySpecHash) {
+		return outdatedReasonBrokerSpecChanged
+	}
+	if !tlsSecretUpToDate(annotations[tlsSecretSignatureAnnotationName], expected.TlsSecretHash, expected.TlsSecretResourceVersion) {
+		return outdatedReasonTlsSecretChanged
+	}
+	return ""
+}
+
+func brokerStsOutdatedReason(sts *appsv1.StatefulSet, expected brokerSignatures) string {
+	return outdatedReason(sts.Spec.Template.ObjectMeta.Annotations, expected)
+}
+
+func brokerPodOutdatedReason(pod *corev1.Pod, expected brokerSignatures) string {
+	return outdatedReason(pod.ObjectMeta.Annotations, expected)
+}
+
+func brokerStsOutdated(sts *appsv1.StatefulSet, expected brokerSignatures) bool {
+	return brokerStsOutdatedReason(sts, expected) != ""
+}
+
+func brokerPodOutdated(pod *corev1.Pod, expected brokerSignatures) bool {
+	return brokerPodOutdatedReason(pod, expected) != ""
 }
 
 func brokerMonitoringOutdated(monitoring *appsv1.Deployment, expectedMonitoringSpecHash string) bool {

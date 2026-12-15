@@ -439,13 +439,26 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 	automatedPodUpdateStrategy := (pubsubpluseventbroker.Spec.UpdateStrategy != eventbrokerv1beta1.ManualPodRestartUpdateStrategy)
 	brokerSpecHash := brokerSpecHash(pubsubpluseventbroker.Spec)
 	tlsSecretHash, tlsSecretResourceVersion := r.tlsSecretHash(ctx, pubsubpluseventbroker)
+	// A StatefulSet being deleted (e.g. orphan-deleted to be recreated with a new volume claim
+	// template) must be gone before it can be recreated
+	waitForStsDeletion := func(sts *appsv1.StatefulSet) (bool, ctrl.Result) {
+		if sts.DeletionTimestamp == nil {
+			return false, ctrl.Result{}
+		}
+		log.Info("StatefulSet is being deleted, waiting for deletion to finish", "StatefulSet.Name", sts.Name)
+		return true, ctrl.Result{RequeueAfter: 2 * time.Second}
+	}
 	// Check if Primary StatefulSet already exists, if not create a new one
 	stsP = &appsv1.StatefulSet{}
 	stsPName := getStatefulsetName(pubsubpluseventbroker.Name, "p")
 	err = r.Get(ctx, types.NamespacedName{Name: stsPName, Namespace: pubsubpluseventbroker.Namespace}, stsP)
 	if err != nil && errors.IsNotFound(err) {
 		// Define a new statefulset
-		stsP := r.createStatefulsetForEventBroker(stsPName, ctx, pubsubpluseventbroker, sa, adminSecret, preSharedAuthKeySecret, monitoringSecret)
+		stsP, err := r.createStatefulsetForEventBroker(stsPName, ctx, pubsubpluseventbroker, sa, adminSecret, preSharedAuthKeySecret, monitoringSecret)
+		if err != nil {
+			r.recordErrorState(ctx, log, pubsubpluseventbroker, err, ResourceErrorReason, "Invalid storage size", "StatefulSet.Name", stsPName)
+			return ctrl.Result{}, err
+		}
 		log.Info("Creating a new Primary StatefulSet", "StatefulSet.Namespace", stsP.Namespace, "StatefulSet.Name", stsP.Name)
 		err = r.Create(ctx, stsP)
 		if err != nil {
@@ -459,6 +472,9 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 		r.recordErrorState(ctx, log, pubsubpluseventbroker, err, ResourceErrorReason, "Failed to get Primary StatefulSet")
 		return ctrl.Result{}, err
 	}
+	if wait, res := waitForStsDeletion(stsP); wait {
+		return res, nil
+	}
 
 	if haDeployment {
 		// Add backup and monitor statefulsets
@@ -468,7 +484,11 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 		err = r.Get(ctx, types.NamespacedName{Name: stsBName, Namespace: pubsubpluseventbroker.Namespace}, stsB)
 		if err != nil && errors.IsNotFound(err) {
 			// Define a new statefulset
-			stsB := r.createStatefulsetForEventBroker(stsBName, ctx, pubsubpluseventbroker, sa, adminSecret, preSharedAuthKeySecret, monitoringSecret)
+			stsB, err := r.createStatefulsetForEventBroker(stsBName, ctx, pubsubpluseventbroker, sa, adminSecret, preSharedAuthKeySecret, monitoringSecret)
+			if err != nil {
+				r.recordErrorState(ctx, log, pubsubpluseventbroker, err, ResourceErrorReason, "Invalid storage size", "StatefulSet.Name", stsBName)
+				return ctrl.Result{}, err
+			}
 			log.Info("Creating a new Backup StatefulSet", "StatefulSet.Namespace", stsB.Namespace, "StatefulSet.Name", stsB.Name)
 			err = r.Create(ctx, stsB)
 			if err != nil {
@@ -482,6 +502,9 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 			r.recordErrorState(ctx, log, pubsubpluseventbroker, err, ResourceErrorReason, "Failed to get Backup StatefulSet")
 			return ctrl.Result{}, err
 		}
+		if wait, res := waitForStsDeletion(stsB); wait {
+			return res, nil
+		}
 
 		// == Check if Monitor StatefulSet already exists, if not create a new one
 		stsM = &appsv1.StatefulSet{}
@@ -489,7 +512,11 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 		err = r.Get(ctx, types.NamespacedName{Name: stsMName, Namespace: pubsubpluseventbroker.Namespace}, stsM)
 		if err != nil && errors.IsNotFound(err) {
 			// Define a new statefulset
-			stsM := r.createStatefulsetForEventBroker(stsMName, ctx, pubsubpluseventbroker, sa, adminSecret, preSharedAuthKeySecret, monitoringSecret)
+			stsM, err := r.createStatefulsetForEventBroker(stsMName, ctx, pubsubpluseventbroker, sa, adminSecret, preSharedAuthKeySecret, monitoringSecret)
+			if err != nil {
+				r.recordErrorState(ctx, log, pubsubpluseventbroker, err, ResourceErrorReason, "Invalid storage size", "StatefulSet.Name", stsMName)
+				return ctrl.Result{}, err
+			}
 			log.Info("Creating a new Monitor StatefulSet", "StatefulSet.Namespace", stsM.Namespace, "StatefulSet.Name", stsM.Name)
 			err = r.Create(ctx, stsM)
 			if err != nil {
@@ -503,6 +530,9 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 			r.recordErrorState(ctx, log, pubsubpluseventbroker, err, ResourceErrorReason, "Failed to get Monitor StatefulSet")
 			return ctrl.Result{}, err
 		}
+		if wait, res := waitForStsDeletion(stsM); wait {
+			return res, nil
+		}
 	}
 
 	// Migrate legacy resourceVersion-format TLS annotations (Operator <= 1.4.0) in place while they
@@ -512,7 +542,13 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 	if haDeployment {
 		stssForTlsMigration = append(stssForTlsMigration, stsB, stsM)
 	}
-	if err := r.migrateLegacyTlsAnnotations(ctx, pubsubpluseventbroker, stssForTlsMigration, tlsSecretHash, tlsSecretResourceVersion); err != nil {
+	signatures := brokerSignatures{
+		SpecHash:                 brokerSpecHash,
+		LegacySpecHash:           legacyBrokerSpecHash(pubsubpluseventbroker.Spec),
+		TlsSecretHash:            tlsSecretHash,
+		TlsSecretResourceVersion: tlsSecretResourceVersion,
+	}
+	if err := r.migrateLegacyAnnotations(ctx, pubsubpluseventbroker, stssForTlsMigration, signatures.TlsSecretHash, signatures.TlsSecretResourceVersion, signatures.SpecHash, signatures.LegacySpecHash); err != nil {
 		if stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded) {
 			return ctrl.Result{}, nil
 		}
@@ -520,10 +556,26 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 		return ctrl.Result{}, err
 	}
 
+	// Bring the data volumes to the requested size; expands PVCs and recreates StatefulSets as needed
+	stssForDataVolumes := []*appsv1.StatefulSet{stsP}
+	if haDeployment {
+		// order monitor, backup, primary
+		stssForDataVolumes = []*appsv1.StatefulSet{stsM, stsB, stsP}
+	}
+	dataVolumes, err := r.reconcileDataVolumes(ctx, pubsubpluseventbroker, stssForDataVolumes)
+	if err != nil {
+		r.recordErrorState(ctx, log, pubsubpluseventbroker, err, ResourceErrorReason, "Failed to reconcile data volumes")
+		return ctrl.Result{}, err
+	}
+	if dataVolumes.RequeueAfter > 0 {
+		log.V(1).Info("Data volume reconcile in progress, requeueing", "reason", dataVolumes.Reason, "requeueAfter", dataVolumes.RequeueAfter.String())
+		return ctrl.Result{RequeueAfter: dataVolumes.RequeueAfter}, nil
+	}
+
 	// Check and address if statefulsets require update
 	if haDeployment {
 		// Monitor
-		if brokerStsOutdated(stsM, brokerSpecHash, tlsSecretHash, tlsSecretResourceVersion) {
+		if brokerStsOutdated(stsM, signatures) {
 			log.Info("Updating existing Monitor StatefulSet", "StatefulSet.Namespace", stsM.Namespace, "StatefulSet.Name", stsM.Name)
 			r.updateStatefulsetForEventBroker(stsM, ctx, pubsubpluseventbroker, sa, adminSecret, preSharedAuthKeySecret, monitoringSecret)
 			err = r.Update(ctx, stsM)
@@ -536,7 +588,7 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 		}
 		log.V(1).Info("Detected up-to-date existing Monitor StatefulSet", " StatefulSet.Name", stsM.Name)
 		// Backup
-		if brokerStsOutdated(stsB, brokerSpecHash, tlsSecretHash, tlsSecretResourceVersion) {
+		if brokerStsOutdated(stsB, signatures) {
 			log.Info("Updating existing Backup StatefulSet", "StatefulSet.Namespace", stsB.Namespace, "StatefulSet.Name", stsB.Name)
 			r.updateStatefulsetForEventBroker(stsB, ctx, pubsubpluseventbroker, sa, adminSecret, preSharedAuthKeySecret, monitoringSecret)
 			err = r.Update(ctx, stsB)
@@ -550,7 +602,7 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 		log.V(1).Info("Detected up-to-date existing Backup StatefulSet", " StatefulSet.Name", stsB.Name)
 	}
 	// Primary (includes non-HA case)
-	if brokerStsOutdated(stsP, brokerSpecHash, tlsSecretHash, tlsSecretResourceVersion) {
+	if brokerStsOutdated(stsP, signatures) {
 		log.Info("Updating existing Primary StatefulSet", "StatefulSet.Namespace", stsP.Namespace, "StatefulSet.Name", stsP.Name)
 		r.updateStatefulsetForEventBroker(stsP, ctx, pubsubpluseventbroker, sa, adminSecret, preSharedAuthKeySecret, monitoringSecret)
 		err = r.Update(ctx, stsP)
@@ -604,7 +656,7 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 				r.recordErrorState(ctx, log, pubsubpluseventbroker, err, ResourceErrorReason, "Failed to list Monitor pod", "PubSubPlusEventBroker.Namespace", pubsubpluseventbroker.Namespace, "PubSubPlusEventBroker.Name", pubsubpluseventbroker.Name)
 				return ctrl.Result{}, err
 			}
-			if brokerPodOutdated(brokerPod, brokerSpecHash, tlsSecretHash, tlsSecretResourceVersion) {
+			if r.podNeedsRestart(ctx, log, brokerPod, signatures) {
 				if brokerPod.ObjectMeta.DeletionTimestamp == nil {
 					// Restart the Monitor pod to sync with its Statefulset config
 					log.Info("Monitor pod outdated, restarting to reflect latest updates", "Pod.Namespace", &brokerPod.Namespace, "Pod.Name", &brokerPod.Name)
@@ -624,7 +676,7 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 				// Just requeue
 				return ctrl.Result{RequeueAfter: time.Duration(5) * time.Second}, nil
 			}
-			if brokerPodOutdated(brokerPod, brokerSpecHash, tlsSecretHash, tlsSecretResourceVersion) {
+			if r.podNeedsRestart(ctx, log, brokerPod, signatures) {
 				if brokerPod.ObjectMeta.DeletionTimestamp == nil {
 					// Restart the Standby pod to sync with its Statefulset config
 					log.Info("Standby pod outdated, restarting to reflect latest updates", "Pod.Namespace", &brokerPod.Namespace, "Pod.Name", &brokerPod.Name)
@@ -651,7 +703,7 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 				return ctrl.Result{RequeueAfter: time.Duration(5) * time.Second}, nil
 			}
 		}
-		if brokerPodOutdated(brokerPod, brokerSpecHash, tlsSecretHash, tlsSecretResourceVersion) {
+		if r.podNeedsRestart(ctx, log, brokerPod, signatures) {
 			if brokerPod.ObjectMeta.DeletionTimestamp == nil {
 				// Restart the Active Pod to sync with its Statefulset config
 				log.Info("Active pod outdated, restarting to reflect latest updates", "Pod.Namespace", &brokerPod.Namespace, "Pod.Name", &brokerPod.Name)
@@ -780,6 +832,7 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 		ServiceType:            string(svc.Spec.Type),
 		StatefulSets:           statefulSets,
 		BrokerImage:            brokerImage,
+		DataVolumes:            dataVolumes.Statuses,
 	}
 	pubsubpluseventbroker.Status.Monitoring = eventbrokerv1beta1.MonitoringSubStatus{
 		Enabled: strconv.FormatBool(prometheusExporterEnabled),
@@ -799,10 +852,29 @@ func (r *PubSubPlusEventBrokerReconciler) Reconcile(ctx context.Context, req ctr
 		return ctrl.Result{}, err
 	}
 
+	// Poll while a data volume expansion is in progress
+	if dataVolumes.PollAfter > 0 {
+		return ctrl.Result{RequeueAfter: dataVolumes.PollAfter}, nil
+	}
 	// When finished still reconcile periodically to wake up periodically
 	return ctrl.Result{RequeueAfter: 10 * time.Minute}, nil
 
 } // End of Reconcile
+
+// podNeedsRestart reports whether the broker pod is out of sync with its StatefulSet signatures
+// or its data volume waits for a restart to finish the file system expansion.
+func (r *PubSubPlusEventBrokerReconciler) podNeedsRestart(ctx context.Context, log logr.Logger, pod *corev1.Pod, signatures brokerSignatures) bool {
+	if brokerPodOutdated(pod, signatures) {
+		return true
+	}
+	needsRestart, err := r.dataVolumeNeedsRestart(ctx, pod)
+	if err != nil {
+		// do not block the reconcile on a failed check; it is retried on the next pass
+		log.Info("Failed to check the data volume for a pending file system expansion", "Pod.Name", pod.Name, "error", err.Error())
+		return false
+	}
+	return needsRestart
+}
 
 // getPodNames returns the pod names of the array of pods passed in
 func getPodNames(pods []corev1.Pod) []string {

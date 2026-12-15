@@ -37,6 +37,7 @@ __Contents:__
         - [Using an existing Storage Class](#using-an-existing-storage-class)
         - [Creating a new Storage Class](#creating-a-new-storage-class)
       - [Assigning existing PVC (Persistent Volume Claim)](#assigning-existing-pvc-persistent-volume-claim)
+      - [Expanding storage](#expanding-storage)
       - [Storage solutions and providers](#storage-solutions-and-providers)
     - [Accessing Broker Services](#accessing-broker-services)
       - [Serving Pod Selection](#serving-pod-selection)
@@ -436,6 +437,62 @@ spec:
 ```
 
 Note: Whenever existing PVC is reused, the deployment should maintain the same name to keep DNS configurations in sync. An out of sync DNS configuration will produce unintended consequences.
+
+#### Expanding storage
+
+The data volumes of a running deployment can be grown by increasing `spec.storage.messagingNodeStorageSize` and/or `spec.storage.monitorNodeStorageSize` in the broker spec:
+```yaml
+spec:
+  storage:
+    messagingNodeStorageSize: 50Gi   # was 30Gi
+    monitorNodeStorageSize: 5Gi      # was 3Gi
+```
+
+Requirements:
+* The Storage Class of the PVCs must allow [volume expansion](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#expanding-persistent-volumes-claims) (`allowVolumeExpansion: true`). Check with `kubectl get storageclass <name> -o jsonpath='{.allowVolumeExpansion}'`.
+* The Operator needs RBAC permissions to `get`, `list`, `watch` and `patch` `persistentvolumeclaims` and to `get`, `list` and `watch` `storageclasses` (cluster-scoped). These are included in the default Operator ClusterRole; adjust any customized RBAC accordingly.
+
+What happens:
+1. For each broker node the Operator patches the requested size of its data PVC, named `data-<statefulset-name>-0` (for example `data-my-broker-pubsubplus-p-0`), one PVC at a time.
+2. Because the volume claim template of a StatefulSet cannot be modified, the Operator then deletes and recreates the StatefulSet with its pods orphaned, so the template matches the new size. The broker pods keep running and are **not** restarted.
+3. The storage backend expands the volume, and where supported the kubelet grows the file system online while the broker keeps running.
+4. If the CSI driver can only expand the file system offline, the PVC reports the `FileSystemResizePending` condition and the expansion completes only after the pod restarts. With `spec.updateStrategy: automatedRolling` (default) the Operator restarts the affected pods in the HA-safe order Monitor, then Standby, then Active, as for a [rolling update](#rolling-vs-manual-update). With `manualPodRestart` the pending restart is reported in the `DataVolumesReady` condition and the user restarts the pods.
+
+>Note: Previous Operator versions restarted the broker pods when a storage size changed. A storage size change now no longer restarts the pods; only switching between ephemeral (`0`) and persistent storage still changes the pod signature. When upgrading the Operator, the signature annotations of existing broker pods are migrated in place, so the upgrade itself does not restart the brokers.
+
+>**Important**: Growing the data volume does not raise the broker's spool quota. To make the additional space usable for guaranteed messaging, raise `spec.systemScaling.maxSpoolUsage` (in MB) separately; note that this change restarts the broker pods and may require the manual steps listed in [Update Limitations](#update-limitations).
+
+Progress is reported in the `DataVolumesReady` status condition of the broker:
+
+| Reason | Status | Meaning |
+| --- | --- | --- |
+| `AllVolumesAtDesiredSize` | True | All operator-managed data volumes have reached the requested size (or there are none). |
+| `VolumeExpansionInProgress` | False | A PVC expansion has been requested, the StatefulSet is being recreated, or the storage backend / file system resize is still in progress. |
+| `VolumeExpansionFailed` | False | The PVC could not be patched, the Storage Class could not be read, or the storage backend reports a resize error. |
+| `VolumeShrinkNotSupported` | False | The requested size is smaller than the current PVC or volume claim template size. |
+| `StorageClassNotExpandable` | False | The Storage Class does not exist or does not allow volume expansion. |
+| `StorageConfigChangeUnsupported` | False | The spec switches an existing broker node between ephemeral and persistent storage (or to a custom volume mount). |
+| `InvalidStorageSize` | False | The requested storage size cannot be parsed. |
+
+The requested size and actual capacity of every operator-managed data PVC are listed in `status.broker.dataVolumes`:
+```sh
+kubectl get eventbroker <broker-deployment-name> -o jsonpath='{.status.conditions[?(@.type=="DataVolumesReady")]}'
+kubectl get eventbroker <broker-deployment-name> -o jsonpath='{.status.broker.dataVolumes}'
+```
+
+The Operator also emits [events](#viewing-events) on the broker object:
+* `VolumeExpansionRequested` (Normal): the PVC size has been patched.
+* `StatefulSetRecreated` (Normal): the StatefulSet is recreated with the new volume claim template; pods keep running.
+* `DataVolumeExpanded` (Normal): all data volumes reached their desired size; reminds that the spool quota is unchanged.
+* `SpoolExceedsDataVolume` (Warning): the configured max spool usage exceeds the capacity of a messaging node data volume.
+* `VolumeExpansionFailed`, `VolumeShrinkNotSupported`, `StorageClassNotExpandable`, `StorageConfigChangeUnsupported`, `InvalidStorageSize` (Warning): the corresponding `DataVolumesReady` reason, when the condition changes.
+
+Limitations:
+* Shrinking a data volume is not supported.
+* Changing the Storage Class (`spec.storage.useStorageClass`) of an existing deployment is not supported.
+* Switching a broker node between ephemeral and persistent storage is not supported.
+* PVCs assigned through `customVolumeMount` are managed by the user and are not expanded by the Operator.
+* In developer mode (`spec.developer: true`) the messaging node storage size is fixed and is not affected by `messagingNodeStorageSize`.
 
 #### Storage solutions and providers
 
@@ -1441,7 +1498,7 @@ The following table lists parameters for which update using [Modify Deployment](
 | `spec.preSharedAuthKeySecret` | Any updates are ignored, [manual change of key is required using CLI](https://docs.solace.com/Features/HA-Redundancy/Pre-Shared-Keys-SMB.htm?Highlight=pre-shared#How2).|
 | `spec.systemScaling.maxConnections` | Scaling up a broker deployment requires two steps: first, to update the deployment with the desired target `systemScaling` and next, to [manually update scaling using the CLI](https://docs.solace.com/Software-Broker/Set-Scaling-Params-HA.htm#Step_2__Increase_the_Value_of_the_Scaling_Parameter(s)) on each broker. |
 | `spec.systemScaling.maxQueueMessages` | As for `maxConnections`. |
-| `spec.systemScaling.maxSpoolUsage` | As for `maxConnections`, but here storage size might need to be increased. Follow the specific instructions of your Kubernetes or storage provider to [manually expand the volume claims](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#expanding-persistent-volumes-claims) for the PVCs used. |
+| `spec.systemScaling.maxSpoolUsage` | As for `maxConnections`, but here storage size might need to be increased first; see [Expanding storage](#expanding-storage). |
 | `spec.redundancy` | Changing a broker deployment from non-HA to HA or HA to non-HA is not supported by simply updating this parameter. |
 
 >**Important**: If you are using ephemeral storage for Monitor nodes, the monitor picks up any of the above updates. However, message routing broker nodes do not—you must manually bring all broker nodes back in sync after a monitor restart.

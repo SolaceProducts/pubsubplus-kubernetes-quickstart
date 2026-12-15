@@ -29,10 +29,11 @@ import (
 type ConditionName string
 
 const (
-	NoWarningsCondition      = "NoWarnings"
-	ServiceReadyCondition    = "ServiceReady"
-	HAReadyCondition         = "HAReady"
-	MonitoringReadyCondition = "MonitoringReady"
+	NoWarningsCondition       = "NoWarnings"
+	ServiceReadyCondition     = "ServiceReady"
+	HAReadyCondition          = "HAReady"
+	MonitoringReadyCondition  = "MonitoringReady"
+	DataVolumesReadyCondition = "DataVolumesReady"
 )
 
 type ConditionReason string
@@ -48,6 +49,13 @@ const (
 	MissingReadyPodReason                    = "MissingReadyPod"
 	AtLeastOnePodPendingReason               = "AtLeastOnePodPending"
 	ScalingParameterMisConfigurationReason   = "ScalingParameterMisconfigured"
+	AllVolumesAtDesiredSizeReason            = "AllVolumesAtDesiredSize"
+	VolumeExpansionInProgressReason          = "VolumeExpansionInProgress"
+	VolumeExpansionFailedReason              = "VolumeExpansionFailed"
+	VolumeShrinkNotSupportedReason           = "VolumeShrinkNotSupported"
+	StorageClassNotExpandableReason          = "StorageClassNotExpandable"
+	StorageConfigChangeUnsupportedReason     = "StorageConfigChangeUnsupported"
+	InvalidStorageSizeReason                 = "InvalidStorageSize"
 )
 
 // sets or updates a status condition using helper from meta
